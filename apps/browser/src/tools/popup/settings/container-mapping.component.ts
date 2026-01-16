@@ -124,15 +124,31 @@ export class ContainerMappingComponent implements OnInit {
       };
     }>("containerSwitching.getSettings");
 
+    // eslint-disable-next-line no-console
+    console.log("[ContainerMapping UI] loadSettings response:", response);
+
     if (response?.result) {
       this.enabled = response.result.enabled ?? false;
       const savedMapping: Record<string, UserId> = response.result.mapping ?? {};
+
+      // eslint-disable-next-line no-console
+      console.log("[ContainerMapping UI] parsed:", {
+        enabled: this.enabled,
+        savedMapping,
+        containers: this.containers,
+      });
 
       // Build mappings array
       this.mappings = this.containers.map((container) => ({
         container,
         accountId: savedMapping[container.cookieStoreId] ?? null,
       }));
+
+      // eslint-disable-next-line no-console
+      console.log("[ContainerMapping UI] built mappings:", this.mappings);
+    } else {
+      // eslint-disable-next-line no-console
+      console.log("[ContainerMapping UI] no result in response");
     }
   }
 

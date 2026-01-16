@@ -40,11 +40,15 @@ export class ContainerAccountSwitcherBackground {
   }
 
   async init(): Promise<void> {
+    // eslint-disable-next-line no-console
+    console.log("[ContainerSwitcher] init called, shouldSkip:", this.shouldSkipForBrowser());
     if (this.shouldSkipForBrowser()) {
       return;
     }
 
     await this.loadSettings();
+    // eslint-disable-next-line no-console
+    console.log("[ContainerSwitcher] after loadSettings, enabled:", this.enabled);
 
     this.accountService.activeAccount$.pipe(takeUntil(this.destroy$)).subscribe((account) => {
       this.currentAccountId = account?.id ?? null;
@@ -52,6 +56,9 @@ export class ContainerAccountSwitcherBackground {
 
     if (this.enabled) {
       this.registerListeners();
+    } else {
+      // eslint-disable-next-line no-console
+      console.log("[ContainerSwitcher] NOT registering listeners because enabled is false");
     }
   }
 
@@ -82,30 +89,37 @@ export class ContainerAccountSwitcherBackground {
   }
 
   private registerListeners(): void {
-    chrome.tabs.onActivated.addListener(this.handleTabActivated);
-    chrome.windows.onFocusChanged.addListener(this.handleWindowFocusChanged);
+    // eslint-disable-next-line no-console
+    console.log("[ContainerSwitcher] registerListeners called");
+    // Use browser.* API for Firefox
+    browser.tabs.onActivated.addListener(this.handleTabActivated);
+    browser.windows.onFocusChanged.addListener(this.handleWindowFocusChanged);
   }
 
   private removeListeners(): void {
-    chrome.tabs.onActivated.removeListener(this.handleTabActivated);
-    chrome.windows.onFocusChanged.removeListener(this.handleWindowFocusChanged);
+    browser.tabs.onActivated.removeListener(this.handleTabActivated);
+    browser.windows.onFocusChanged.removeListener(this.handleWindowFocusChanged);
   }
 
   private handleTabActivated = (activeInfo: chrome.tabs.OnActivatedInfo): void => {
+    // eslint-disable-next-line no-console
+    console.log("[ContainerSwitcher] handleTabActivated:", activeInfo);
     this.scheduleContainerCheck(activeInfo.tabId);
   };
 
   private handleWindowFocusChanged = async (windowId: number): Promise<void> => {
-    if (windowId === chrome.windows.WINDOW_ID_NONE) {
+    if (windowId === browser.windows.WINDOW_ID_NONE) {
       return;
     }
-    const tabs = await chrome.tabs.query({ active: true, windowId });
+    const tabs = await browser.tabs.query({ active: true, windowId });
     if (tabs[0]?.id) {
       this.scheduleContainerCheck(tabs[0].id);
     }
   };
 
   private scheduleContainerCheck(tabId: number): void {
+    // eslint-disable-next-line no-console
+    console.log("[ContainerSwitcher] scheduleContainerCheck for tab:", tabId);
     if (this.debounceTimeout) {
       clearTimeout(this.debounceTimeout);
     }
@@ -115,37 +129,60 @@ export class ContainerAccountSwitcherBackground {
   }
 
   private async checkAndSwitch(tabId: number): Promise<void> {
+    // eslint-disable-next-line no-console
+    console.log("[ContainerSwitcher] checkAndSwitch for tab:", tabId);
     try {
       // Cast to FirefoxTab since we only run on Firefox and need cookieStoreId
-      const tab = (await chrome.tabs.get(tabId)) as FirefoxTab;
+      const tab = (await browser.tabs.get(tabId)) as FirefoxTab;
+      // eslint-disable-next-line no-console
+      console.log("[ContainerSwitcher] tab info:", {
+        url: tab.url,
+        cookieStoreId: tab.cookieStoreId,
+      });
       const targetUserId = await this.shouldSwitchForTab(tab, this.mapping);
+      // eslint-disable-next-line no-console
+      console.log(
+        "[ContainerSwitcher] targetUserId:",
+        targetUserId,
+        "currentAccountId:",
+        this.currentAccountId,
+      );
 
       if (!targetUserId) {
+        // eslint-disable-next-line no-console
+        console.log("[ContainerSwitcher] no target user, skipping");
         return;
       }
 
       if (targetUserId === this.currentAccountId) {
+        // eslint-disable-next-line no-console
+        console.log("[ContainerSwitcher] already on correct account, skipping");
         return;
       }
 
       // Verify account still exists
       const accounts = await firstValueFrom(this.accountService.accounts$);
       if (!accounts[targetUserId]) {
+        // eslint-disable-next-line no-console
+        console.log("[ContainerSwitcher] target account no longer exists, removing mapping");
         // Stale mapping, remove it
         delete this.mapping[tab.cookieStoreId!];
         await this.saveMapping();
         return;
       }
 
+      // eslint-disable-next-line no-console
+      console.log("[ContainerSwitcher] SWITCHING to account:", targetUserId);
       await this.main.switchAccount(targetUserId);
-    } catch {
-      // Tab may have been closed, ignore errors silently
+    } catch (error) {
+      // eslint-disable-next-line no-console
+      console.log("[ContainerSwitcher] checkAndSwitch error:", error);
     }
   }
 
   async setEnabled(enabled: boolean): Promise<void> {
     this.enabled = enabled;
-    await chrome.storage.local.set({ [this.STORAGE_KEY_ENABLED]: enabled });
+    await browser.storage.local.set({ [this.STORAGE_KEY_ENABLED]: enabled });
 
     if (enabled) {
       this.registerListeners();
@@ -155,15 +192,23 @@ export class ContainerAccountSwitcherBackground {
   }
 
   async setMapping(cookieStoreId: string, userId: UserId | null): Promise<void> {
+    // eslint-disable-next-line no-console
+    console.log("[ContainerSwitcher] setMapping called:", { cookieStoreId, userId });
     if (userId) {
       this.mapping[cookieStoreId] = userId;
     } else {
       delete this.mapping[cookieStoreId];
     }
+    // eslint-disable-next-line no-console
+    console.log("[ContainerSwitcher] mapping after update:", this.mapping);
     await this.saveMapping();
+    // eslint-disable-next-line no-console
+    console.log("[ContainerSwitcher] saveMapping completed");
   }
 
   async getMapping(): Promise<Record<string, UserId>> {
+    // eslint-disable-next-line no-console
+    console.log("[ContainerSwitcher] getMapping called, returning:", this.mapping);
     return { ...this.mapping };
   }
 
@@ -172,16 +217,32 @@ export class ContainerAccountSwitcherBackground {
   }
 
   private async loadSettings(): Promise<void> {
-    const result = await chrome.storage.local.get([
+    const result = await browser.storage.local.get([
       this.STORAGE_KEY_ENABLED,
       this.STORAGE_KEY_MAPPING,
     ]);
+    // eslint-disable-next-line no-console
+    console.log("[ContainerSwitcher] loadSettings raw result:", result);
     this.enabled = result[this.STORAGE_KEY_ENABLED] ?? false;
     this.mapping = result[this.STORAGE_KEY_MAPPING] ?? {};
+    // eslint-disable-next-line no-console
+    console.log("[ContainerSwitcher] loadSettings parsed:", {
+      enabled: this.enabled,
+      mapping: this.mapping,
+    });
   }
 
   private async saveMapping(): Promise<void> {
-    await chrome.storage.local.set({ [this.STORAGE_KEY_MAPPING]: this.mapping });
+    // eslint-disable-next-line no-console
+    console.log("[ContainerSwitcher] saveMapping writing:", {
+      key: this.STORAGE_KEY_MAPPING,
+      value: this.mapping,
+    });
+    await browser.storage.local.set({ [this.STORAGE_KEY_MAPPING]: this.mapping });
+    // Verify it was saved
+    const verify = await browser.storage.local.get([this.STORAGE_KEY_MAPPING]);
+    // eslint-disable-next-line no-console
+    console.log("[ContainerSwitcher] saveMapping verified in storage:", verify);
   }
 
   destroy(): void {
