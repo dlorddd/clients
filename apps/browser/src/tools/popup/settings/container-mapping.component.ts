@@ -41,6 +41,7 @@ interface ContainerMapping {
 
 @Component({
   selector: "app-container-mapping",
+  standalone: true,
   templateUrl: "container-mapping.component.html",
   imports: [
     CommonModule,
@@ -116,9 +117,10 @@ export class ContainerMappingComponent implements OnInit {
   }
 
   async loadSettings(): Promise<void> {
-    const response = await chrome.runtime.sendMessage({
-      command: "containerSwitching.getSettings",
-    });
+    const response = await BrowserApi.sendMessageWithResponse<{
+      enabled?: boolean;
+      mapping?: Record<string, UserId>;
+    }>("containerSwitching.getSettings");
 
     if (response) {
       this.enabled = response.enabled ?? false;
@@ -134,8 +136,7 @@ export class ContainerMappingComponent implements OnInit {
 
   async onToggleEnabled(): Promise<void> {
     this.enabled = !this.enabled;
-    await chrome.runtime.sendMessage({
-      command: "containerSwitching.setEnabled",
+    await BrowserApi.sendMessage("containerSwitching.setEnabled", {
       enabled: this.enabled,
     });
     this.cdr.markForCheck();
@@ -145,8 +146,7 @@ export class ContainerMappingComponent implements OnInit {
     const select = event.target as HTMLSelectElement;
     const userId = select.value || null;
 
-    await chrome.runtime.sendMessage({
-      command: "containerSwitching.setMapping",
+    await BrowserApi.sendMessage("containerSwitching.setMapping", {
       cookieStoreId,
       userId,
     });
