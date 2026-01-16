@@ -118,13 +118,15 @@ export class ContainerMappingComponent implements OnInit {
 
   async loadSettings(): Promise<void> {
     const response = await BrowserApi.sendMessageWithResponse<{
-      enabled?: boolean;
-      mapping?: Record<string, UserId>;
+      result: {
+        enabled: boolean;
+        mapping: Record<string, UserId>;
+      };
     }>("containerSwitching.getSettings");
 
-    if (response) {
-      this.enabled = response.enabled ?? false;
-      const savedMapping: Record<string, UserId> = response.mapping ?? {};
+    if (response?.result) {
+      this.enabled = response.result.enabled ?? false;
+      const savedMapping: Record<string, UserId> = response.result.mapping ?? {};
 
       // Build mappings array
       this.mappings = this.containers.map((container) => ({
