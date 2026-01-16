@@ -19,6 +19,8 @@ export class BrowserApi {
   static isChromeApi: boolean = !BrowserApi.isSafariApi && typeof chrome !== "undefined";
   static isFirefoxOnAndroid: boolean =
     navigator.userAgent.indexOf("Firefox/") !== -1 && navigator.userAgent.indexOf("Android") !== -1;
+  static isFirefox: boolean =
+    navigator.userAgent.indexOf("Firefox/") !== -1 || navigator.userAgent.indexOf("Gecko/") !== -1;
 
   static get manifestVersion() {
     return chrome.runtime.getManifest().manifest_version;
