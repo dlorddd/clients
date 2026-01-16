@@ -393,6 +393,7 @@ import { fromChromeRuntimeMessaging } from "../platform/utils/from-chrome-runtim
 import { AtRiskCipherBadgeUpdaterService } from "../vault/services/at-risk-cipher-badge-updater.service";
 
 import CommandsBackground from "./commands.background";
+import { ContainerAccountSwitcherBackground } from "./container-account-switcher.background";
 import IdleBackground from "./idle.background";
 import { NativeMessagingBackground } from "./nativeMessaging.background";
 import RuntimeBackground from "./runtime.background";
@@ -551,6 +552,7 @@ export default class MainBackground {
   autoConfirmService: AutomaticUserConfirmationService;
 
   private commandsBackground: CommandsBackground;
+  private containerAccountSwitcher: ContainerAccountSwitcherBackground;
   private contextMenusBackground: ContextMenusBackground;
   private idleBackground: IdleBackground;
   private notificationBackground: NotificationBackground;
@@ -1467,6 +1469,10 @@ export default class MainBackground {
       this.billingAccountProfileStateService,
       this.browserInitialInstallService,
     );
+    this.containerAccountSwitcher = new ContainerAccountSwitcherBackground(
+      this,
+      this.accountService,
+    );
     this.nativeMessagingBackground = new NativeMessagingBackground(
       this.keyService,
       this.encryptService,
@@ -1725,6 +1731,7 @@ export default class MainBackground {
     await this.vaultTimeoutService.init(true);
     this.fido2Background.init();
     await this.runtimeBackground.init();
+    await this.containerAccountSwitcher.init();
     await this.notificationBackground.init();
     this.overlayNotificationsBackground.init();
     this.commandsBackground.init();

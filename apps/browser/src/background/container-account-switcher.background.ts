@@ -7,6 +7,14 @@ import { BrowserApi } from "../platform/browser/browser-api";
 
 import MainBackground from "./main.background";
 
+/**
+ * Firefox-specific extension to chrome.tabs.Tab that includes cookieStoreId.
+ * This property is only available in Firefox and is used to identify container tabs.
+ */
+interface FirefoxTab extends chrome.tabs.Tab {
+  cookieStoreId?: string;
+}
+
 export class ContainerAccountSwitcherBackground {
   private enabled = false;
   private mapping: Record<string, UserId> = {};
@@ -52,7 +60,7 @@ export class ContainerAccountSwitcherBackground {
    * Returns the target UserId or null if no switch needed.
    */
   async shouldSwitchForTab(
-    tab: chrome.tabs.Tab,
+    tab: FirefoxTab,
     mapping: Record<string, UserId>,
   ): Promise<UserId | null> {
     // Ignore internal pages
@@ -83,7 +91,7 @@ export class ContainerAccountSwitcherBackground {
     chrome.windows.onFocusChanged.removeListener(this.handleWindowFocusChanged);
   }
 
-  private handleTabActivated = (activeInfo: chrome.tabs.TabActiveInfo): void => {
+  private handleTabActivated = (activeInfo: chrome.tabs.OnActivatedInfo): void => {
     this.scheduleContainerCheck(activeInfo.tabId);
   };
 
@@ -108,7 +116,8 @@ export class ContainerAccountSwitcherBackground {
 
   private async checkAndSwitch(tabId: number): Promise<void> {
     try {
-      const tab = await chrome.tabs.get(tabId);
+      // Cast to FirefoxTab since we only run on Firefox and need cookieStoreId
+      const tab = (await chrome.tabs.get(tabId)) as FirefoxTab;
       const targetUserId = await this.shouldSwitchForTab(tab, this.mapping);
 
       if (!targetUserId) {

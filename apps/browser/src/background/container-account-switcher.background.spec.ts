@@ -30,16 +30,35 @@ describe("ContainerAccountSwitcherBackground", () => {
     accountService = mock<AccountService>();
 
     // Mock activeAccount$
-    const activeAccountSubject = new BehaviorSubject<{ id: UserId; email: string } | null>({
+    const activeAccountSubject = new BehaviorSubject<{
+      id: UserId;
+      email: string;
+      emailVerified: boolean;
+      name: string | undefined;
+      creationDate: Date | undefined;
+    } | null>({
       id: mockUserId1,
       email: "user1@test.com",
+      emailVerified: true,
+      name: "User 1",
+      creationDate: undefined,
     });
     accountService.activeAccount$ = activeAccountSubject.asObservable();
 
     // Mock accounts$
     const accountsSubject = new BehaviorSubject<Record<UserId, AccountInfo>>({
-      [mockUserId1]: { email: "user1@test.com", emailVerified: true, name: "User 1" },
-      [mockUserId2]: { email: "user2@test.com", emailVerified: true, name: "User 2" },
+      [mockUserId1]: {
+        email: "user1@test.com",
+        emailVerified: true,
+        name: "User 1",
+        creationDate: undefined,
+      },
+      [mockUserId2]: {
+        email: "user2@test.com",
+        emailVerified: true,
+        name: "User 2",
+        creationDate: undefined,
+      },
     });
     accountService.accounts$ = accountsSubject.asObservable();
 
@@ -76,8 +95,13 @@ describe("ContainerAccountSwitcherBackground", () => {
   });
 
   describe("shouldSwitchForTab", () => {
+    // Helper to create a mock Firefox tab with cookieStoreId
+    // Uses unknown intermediate cast since cookieStoreId is Firefox-specific
+    const createMockFirefoxTab = (url: string, cookieStoreId: string) =>
+      ({ url, cookieStoreId }) as unknown as chrome.tabs.Tab & { cookieStoreId?: string };
+
     it("should return null for tabs with about: URLs", async () => {
-      const tab = { url: "about:blank", cookieStoreId: "firefox-container-1" } as chrome.tabs.Tab;
+      const tab = createMockFirefoxTab("about:blank", "firefox-container-1");
 
       const result = await sut.shouldSwitchForTab(tab, { "firefox-container-1": mockUserId1 });
 
@@ -85,10 +109,7 @@ describe("ContainerAccountSwitcherBackground", () => {
     });
 
     it("should return null for tabs with moz-extension: URLs", async () => {
-      const tab = {
-        url: "moz-extension://abc/popup.html",
-        cookieStoreId: "firefox-container-1",
-      } as chrome.tabs.Tab;
+      const tab = createMockFirefoxTab("moz-extension://abc/popup.html", "firefox-container-1");
 
       const result = await sut.shouldSwitchForTab(tab, { "firefox-container-1": mockUserId1 });
 
@@ -96,10 +117,7 @@ describe("ContainerAccountSwitcherBackground", () => {
     });
 
     it("should return null for default container", async () => {
-      const tab = {
-        url: "https://example.com",
-        cookieStoreId: "firefox-default",
-      } as chrome.tabs.Tab;
+      const tab = createMockFirefoxTab("https://example.com", "firefox-default");
 
       const result = await sut.shouldSwitchForTab(tab, { "firefox-container-1": mockUserId1 });
 
@@ -107,10 +125,7 @@ describe("ContainerAccountSwitcherBackground", () => {
     });
 
     it("should return null for unmapped container", async () => {
-      const tab = {
-        url: "https://example.com",
-        cookieStoreId: "firefox-container-99",
-      } as chrome.tabs.Tab;
+      const tab = createMockFirefoxTab("https://example.com", "firefox-container-99");
 
       const result = await sut.shouldSwitchForTab(tab, { "firefox-container-1": mockUserId1 });
 
@@ -118,10 +133,7 @@ describe("ContainerAccountSwitcherBackground", () => {
     });
 
     it("should return userId for mapped container", async () => {
-      const tab = {
-        url: "https://example.com",
-        cookieStoreId: "firefox-container-1",
-      } as chrome.tabs.Tab;
+      const tab = createMockFirefoxTab("https://example.com", "firefox-container-1");
 
       const result = await sut.shouldSwitchForTab(tab, { "firefox-container-1": mockUserId1 });
 
