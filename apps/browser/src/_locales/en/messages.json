@@ -6465,6 +6465,7 @@
   "resizeSideNavigation": {
     "message": "Resize side navigation"
   },
+<<<<<<< HEAD
   "whoCanView": {
     "message": "Who can view"
   },
@@ -6639,5 +6640,26 @@
   },
   "errorImportingMyItemsMultiCollection": {
     "message": "You cannot import items into My Items that are part of multiple collections"
+  },
+  "containerAccountSwitching": {
+    "message": "Container Account Switching"
+  },
+  "containerMappings": {
+    "message": "Container Mappings"
+  },
+  "containerSwitchingDescription": {
+    "message": "Automatically switch Bitwarden accounts when focusing tabs in Firefox containers."
+  },
+  "containerSwitchingFirefoxOnly": {
+    "message": "This feature is only available in Firefox desktop."
+  },
+  "enableContainerSwitching": {
+    "message": "Enable Container Switching"
+  },
+  "noContainersFound": {
+    "message": "No Firefox containers found. Create containers in Firefox settings."
+  },
+  "notMapped": {
+    "message": "Not mapped"
   }
 }
