@@ -30,6 +30,7 @@ import {
 } from "@bitwarden/components";
 
 import { CurrentAccountComponent } from "../../../auth/popup/account-switching/current-account.component";
+import { BrowserApi } from "../../../platform/browser/browser-api";
 import { PopOutComponent } from "../../../platform/popup/components/pop-out.component";
 import { PopupHeaderComponent } from "../../../platform/popup/layout/popup-header.component";
 import { PopupPageComponent } from "../../../platform/popup/layout/popup-page.component";
@@ -54,6 +55,7 @@ import { PopupPageComponent } from "../../../platform/popup/layout/popup-page.co
 })
 export class SettingsV2Component {
   readonly NudgeType = NudgeType;
+  protected isFirefoxDesktop = BrowserApi.isFirefox && !BrowserApi.isFirefoxOnAndroid;
 
   private readonly authenticatedAccount$: Observable<Account> =
     this.accountService.activeAccount$.pipe(

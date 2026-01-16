@@ -85,6 +85,15 @@
         <i slot="end" class="bwi bwi-angle-right" aria-hidden="true"></i>
       </a>
     </bit-item>
+    @if (isFirefoxDesktop) {
+      <bit-item>
+        <a bit-item-content routerLink="/container-switching">
+          <i slot="start" class="bwi bwi-collection" aria-hidden="true"></i>
+          {{ "containerAccountSwitching" | i18n }}
+          <i slot="end" class="bwi bwi-angle-right" aria-hidden="true"></i>
+        </a>
+      </bit-item>
+    }
 
     @if (showAdminSettingsLink$ | async) {
       <bit-item>
