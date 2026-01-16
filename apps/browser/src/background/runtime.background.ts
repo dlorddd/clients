@@ -88,6 +88,7 @@ export default class RuntimeBackground {
         BiometricsCommands.CanEnableBiometricUnlock,
         "getUserPremiumStatus",
         "getUrlAutofillTargetingRules",
+        "containerSwitching.getSettings",
       ];
 
       if (messagesWithResponse.includes(msg.command)) {
@@ -223,6 +224,11 @@ export default class RuntimeBackground {
       }
       case "getUrlAutofillTargetingRules": {
         return await this.main.domainSettingsService.getTargetingRulesForUrl(sender.tab?.url);
+      }
+      case "containerSwitching.getSettings": {
+        const mapping = await this.main.containerAccountSwitcher.getMapping();
+        const enabled = await this.main.containerAccountSwitcher.isEnabled();
+        return { enabled, mapping };
       }
     }
   }
@@ -405,6 +411,14 @@ export default class RuntimeBackground {
       }
       case "clearClipboard": {
         await this.main.clearClipboard(msg.clipboardValue, msg.timeoutMs);
+        break;
+      }
+      case "containerSwitching.setEnabled": {
+        await this.main.containerAccountSwitcher.setEnabled(msg.enabled);
+        break;
+      }
+      case "containerSwitching.setMapping": {
+        await this.main.containerAccountSwitcher.setMapping(msg.cookieStoreId, msg.userId);
         break;
       }
     }

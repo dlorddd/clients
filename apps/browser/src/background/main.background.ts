@@ -552,7 +552,7 @@ export default class MainBackground {
   autoConfirmService: AutomaticUserConfirmationService;
 
   private commandsBackground: CommandsBackground;
-  private containerAccountSwitcher: ContainerAccountSwitcherBackground;
+  containerAccountSwitcher: ContainerAccountSwitcherBackground;
   private contextMenusBackground: ContextMenusBackground;
   private idleBackground: IdleBackground;
   private notificationBackground: NotificationBackground;
