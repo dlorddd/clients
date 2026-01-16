@@ -230,6 +230,14 @@ export default class RuntimeBackground {
         const enabled = await this.main.containerAccountSwitcher.isEnabled();
         return { enabled, mapping };
       }
+      case "containerSwitching.setEnabled": {
+        await this.main.containerAccountSwitcher.setEnabled(msg.enabled);
+        break;
+      }
+      case "containerSwitching.setMapping": {
+        await this.main.containerAccountSwitcher.setMapping(msg.cookieStoreId, msg.userId);
+        break;
+      }
     }
   }
 
@@ -411,14 +419,6 @@ export default class RuntimeBackground {
       }
       case "clearClipboard": {
         await this.main.clearClipboard(msg.clipboardValue, msg.timeoutMs);
-        break;
-      }
-      case "containerSwitching.setEnabled": {
-        await this.main.containerAccountSwitcher.setEnabled(msg.enabled);
-        break;
-      }
-      case "containerSwitching.setMapping": {
-        await this.main.containerAccountSwitcher.setMapping(msg.cookieStoreId, msg.userId);
         break;
       }
     }
