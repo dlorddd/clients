@@ -62,16 +62,16 @@ interface ContainerMapping {
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
 export class ContainerMappingComponent implements OnInit {
-  enabled = false;
-  containers: ContainerInfo[] = [];
-  accounts: AccountInfo[] = [];
-  mappings: ContainerMapping[] = [];
-  isFirefox = false;
-  loading = true;
+  readonly enabled = false;
+  readonly containers: ContainerInfo[] = [];
+  readonly accounts: AccountInfo[] = [];
+  readonly mappings: ContainerMapping[] = [];
+  readonly isFirefox = false;
+  readonly loading = true;
 
   constructor(
-    private accountSwitcherService: AccountSwitcherService,
-    private cdr: ChangeDetectorRef,
+    private readonly accountSwitcherService: AccountSwitcherService,
+    private readonly cdr: ChangeDetectorRef,
   ) {}
 
   async ngOnInit(): Promise<void> {
@@ -160,9 +160,8 @@ export class ContainerMappingComponent implements OnInit {
     this.cdr.markForCheck();
   }
 
-  async onMappingChanged(cookieStoreId: string, event: Event): Promise<void> {
-    const select = event.target as HTMLSelectElement;
-    const userId = select.value || null;
+  async onMappingChanged(cookieStoreId: string, value: string): Promise<void> {
+    const userId = value || null;
 
     await BrowserApi.sendMessage("containerSwitching.setMapping", {
       cookieStoreId,

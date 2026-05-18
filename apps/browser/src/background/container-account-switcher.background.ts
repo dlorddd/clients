@@ -70,8 +70,8 @@ export class ContainerAccountSwitcherBackground {
     tab: FirefoxTab,
     mapping: Record<string, UserId>,
   ): Promise<UserId | null> {
-    // Ignore internal pages
-    if (tab.url?.startsWith("about:") || tab.url?.startsWith("moz-extension:")) {
+    // Ignore extension's own pages
+    if (tab.url?.startsWith("moz-extension:")) {
       return null;
     }
 
