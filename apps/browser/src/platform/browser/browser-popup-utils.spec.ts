@@ -1,11 +1,15 @@
 import { createChromeTabMock } from "../../autofill/spec/autofill-mocks";
 
 import { BrowserApi } from "./browser-api";
-import BrowserPopupUtils from "./browser-popup-utils";
+import BrowserPopupUtils, {
+  POPUP_WIDTH_STORAGE_KEY,
+  PopupWidthOptions,
+} from "./browser-popup-utils";
 
 describe("BrowserPopupUtils", () => {
   afterEach(() => {
     jest.clearAllMocks();
+    localStorage.clear();
   });
 
   describe("inSidebar", () => {
@@ -19,6 +23,24 @@ describe("BrowserPopupUtils", () => {
       const win = { location: { href: "https://jest-testing.com?uilocation=popout" } } as Window;
 
       expect(BrowserPopupUtils.inSidebar(win)).toBe(false);
+    });
+  });
+
+  describe("inSidePanel", () => {
+    it("should return true if the window URL contains uilocation=sidepanel", () => {
+      const win = {
+        location: { href: "https://jest-testing.com?uilocation=sidepanel" },
+      } as Window;
+
+      expect(BrowserPopupUtils.inSidePanel(win)).toBe(true);
+    });
+
+    it("should return false if the window URL does not contain uilocation=sidepanel", () => {
+      const win = {
+        location: { href: "https://jest-testing.com?uilocation=popout" },
+      } as Window;
+
+      expect(BrowserPopupUtils.inSidePanel(win)).toBe(false);
     });
   });
 
@@ -140,11 +162,6 @@ describe("BrowserPopupUtils", () => {
 
   describe("openPopout", () => {
     beforeEach(() => {
-      jest.spyOn(BrowserApi, "getPlatformInfo").mockResolvedValueOnce({
-        os: "linux",
-        arch: "x86-64",
-        nacl_arch: "x86-64",
-      });
       jest.spyOn(BrowserApi, "getWindow").mockResolvedValueOnce({
         id: 1,
         left: 100,
@@ -152,11 +169,12 @@ describe("BrowserPopupUtils", () => {
         focused: false,
         alwaysOnTop: false,
         incognito: false,
-        width: 380,
+        width: PopupWidthOptions.default,
       });
+      jest.spyOn(BrowserApi, "getPlatformInfo").mockResolvedValue({
+        os: "win",
+      } as chrome.runtime.PlatformInfo);
       jest.spyOn(BrowserApi, "createWindow").mockImplementation();
-      jest.spyOn(BrowserApi, "updateWindowProperties").mockImplementation();
-      jest.spyOn(BrowserApi, "getPlatformInfo").mockImplementation();
     });
 
     it("creates a window with the default window options", async () => {
@@ -168,7 +186,7 @@ describe("BrowserPopupUtils", () => {
       expect(BrowserApi.createWindow).toHaveBeenCalledWith({
         type: "popup",
         focused: true,
-        width: 380,
+        width: PopupWidthOptions.default,
         height: 630,
         left: 85,
         top: 190,
@@ -197,7 +215,7 @@ describe("BrowserPopupUtils", () => {
       expect(BrowserApi.createWindow).toHaveBeenCalledWith({
         type: "popup",
         focused: true,
-        width: 380,
+        width: PopupWidthOptions.default,
         height: 630,
         left: 85,
         top: 190,
@@ -214,7 +232,7 @@ describe("BrowserPopupUtils", () => {
       expect(BrowserApi.createWindow).toHaveBeenCalledWith({
         type: "popup",
         focused: true,
-        width: 380,
+        width: PopupWidthOptions.default,
         height: 630,
         left: 85,
         top: 190,
@@ -267,7 +285,7 @@ describe("BrowserPopupUtils", () => {
       expect(BrowserApi.createWindow).toHaveBeenCalledWith({
         type: "popup",
         focused: true,
-        width: 380,
+        width: PopupWidthOptions.default,
         height: 630,
         left: 85,
         top: 190,
@@ -275,60 +293,95 @@ describe("BrowserPopupUtils", () => {
       });
     });
 
-    it("exits fullscreen and focuses popout window if the current window is fullscreen and platform is mac", async () => {
+    it("uses the narrow width when localStorage has the narrow setting", async () => {
       const url = "popup/index.html";
       jest.spyOn(BrowserPopupUtils as any, "isSingleActionPopoutOpen").mockResolvedValueOnce(false);
-      jest.spyOn(BrowserApi, "getPlatformInfo").mockReset().mockResolvedValueOnce({
-        os: "mac",
-        arch: "x86-64",
-        nacl_arch: "x86-64",
-      });
-      jest.spyOn(BrowserApi, "getWindow").mockReset().mockResolvedValueOnce({
-        id: 1,
-        left: 100,
-        top: 100,
-        focused: false,
-        alwaysOnTop: false,
-        incognito: false,
-        width: 380,
-        state: "fullscreen",
-      });
-      jest
-        .spyOn(BrowserApi, "createWindow")
-        .mockResolvedValueOnce({ id: 2 } as chrome.windows.Window);
+      localStorage.setItem(POPUP_WIDTH_STORAGE_KEY, "narrow");
 
-      await BrowserPopupUtils.openPopout(url, { senderWindowId: 1 });
-      expect(BrowserApi.updateWindowProperties).toHaveBeenCalledWith(1, {
-        state: "maximized",
-      });
-      expect(BrowserApi.updateWindowProperties).toHaveBeenCalledWith(2, {
-        focused: true,
-      });
+      await BrowserPopupUtils.openPopout(url);
+
+      expect(BrowserApi.createWindow).toHaveBeenCalledWith(
+        expect.objectContaining({
+          width: PopupWidthOptions.narrow,
+        }),
+      );
     });
 
-    it("doesnt exit fullscreen if the platform is not mac", async () => {
+    it("uses the wide width when localStorage has the wide setting", async () => {
       const url = "popup/index.html";
       jest.spyOn(BrowserPopupUtils as any, "isSingleActionPopoutOpen").mockResolvedValueOnce(false);
-      jest.spyOn(BrowserApi, "getPlatformInfo").mockReset().mockResolvedValueOnce({
-        os: "win",
-        arch: "x86-64",
-        nacl_arch: "x86-64",
-      });
-      jest.spyOn(BrowserApi, "getWindow").mockResolvedValueOnce({
-        id: 1,
-        left: 100,
-        top: 100,
-        focused: false,
-        alwaysOnTop: false,
-        incognito: false,
-        width: 380,
-        state: "fullscreen",
+      localStorage.setItem(POPUP_WIDTH_STORAGE_KEY, "wide");
+
+      await BrowserPopupUtils.openPopout(url);
+
+      expect(BrowserApi.createWindow).toHaveBeenCalledWith(
+        expect.objectContaining({
+          width: PopupWidthOptions.wide,
+        }),
+      );
+    });
+
+    it("falls back to chrome.storage width when localStorage has no stored width", async () => {
+      const url = "popup/index.html";
+      jest.spyOn(BrowserPopupUtils as any, "isSingleActionPopoutOpen").mockResolvedValueOnce(false);
+      (chrome.storage.local.get as jest.Mock).mockResolvedValueOnce({
+        "global_popupStyle_popup-width": { __json__: true, value: '"narrow"' },
       });
 
       await BrowserPopupUtils.openPopout(url);
 
-      expect(BrowserApi.updateWindowProperties).not.toHaveBeenCalledWith(1, {
-        state: "maximized",
+      expect(BrowserApi.createWindow).toHaveBeenCalledWith(
+        expect.objectContaining({
+          width: PopupWidthOptions.narrow,
+        }),
+      );
+    });
+
+    it("omits position when on Linux with Wayland-like coordinates (left=0, top=0)", async () => {
+      const url = "popup/index.html";
+      jest.spyOn(BrowserApi, "getWindow").mockReset().mockResolvedValueOnce({
+        id: 2,
+        left: 0,
+        top: 0,
+        focused: false,
+        alwaysOnTop: false,
+        incognito: false,
+        width: PopupWidthOptions.default,
+      });
+      jest.spyOn(BrowserApi, "getPlatformInfo").mockResolvedValue({
+        os: "linux",
+      } as chrome.runtime.PlatformInfo);
+      jest.spyOn(BrowserPopupUtils as any, "isSingleActionPopoutOpen").mockResolvedValueOnce(false);
+
+      await BrowserPopupUtils.openPopout(url);
+
+      expect(BrowserApi.createWindow).toHaveBeenCalledWith({
+        type: "popup",
+        focused: true,
+        width: PopupWidthOptions.default,
+        height: 630,
+        url: `chrome-extension://id/${url}?uilocation=popout`,
+      });
+    });
+
+    it("includes position when on Linux with non-zero window coordinates", async () => {
+      const url = "popup/index.html";
+      // Uses the beforeEach window (left: 100, top: 100) — non-zero, so not Wayland-like.
+      jest.spyOn(BrowserApi, "getPlatformInfo").mockResolvedValue({
+        os: "linux",
+      } as chrome.runtime.PlatformInfo);
+      jest.spyOn(BrowserPopupUtils as any, "isSingleActionPopoutOpen").mockResolvedValueOnce(false);
+
+      await BrowserPopupUtils.openPopout(url);
+
+      expect(BrowserApi.createWindow).toHaveBeenCalledWith({
+        type: "popup",
+        focused: true,
+        width: PopupWidthOptions.default,
+        height: 630,
+        left: 85,
+        top: 190,
+        url: `chrome-extension://id/${url}?uilocation=popout`,
       });
     });
   });

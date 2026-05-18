@@ -1,13 +1,22 @@
 import {
   catchError,
+  concatMap,
+  defer,
   EMPTY,
+  exhaustMap,
   first,
-  firstValueFrom,
+  from,
+  map,
+  Observable,
+  of,
+  retry,
   share,
+  takeUntil,
   startWith,
   Subject,
   switchMap,
   tap,
+  timer,
 } from "rxjs";
 
 import { devFlagEnabled, devFlagValue } from "@bitwarden/browser/platform/flags";
@@ -17,13 +26,21 @@ import { ScheduledTaskNames, TaskSchedulerService } from "@bitwarden/common/plat
 import { LogService } from "@bitwarden/logging";
 import { GlobalStateProvider, KeyDefinition, PHISHING_DETECTION_DISK } from "@bitwarden/state";
 
-import { getPhishingResources, PhishingResourceType } from "../phishing-resources";
+import { PhishingManifest } from "../phishing-manifest.types";
+import {
+  PHISHING_CHECKSUM_URL,
+  PHISHING_MANIFEST_URL,
+  PHISHING_PATCH_BASE_URL,
+  PHISHING_PRIMARY_URL,
+} from "../phishing-resources";
+
+import { PhishingIndexedDbService } from "./phishing-indexeddb.service";
 
 /**
  * Metadata about the phishing data set
  */
 export type PhishingDataMeta = {
-  /** The last known checksum of the phishing data set */
+  /** The last known checksum of the phishing data set (legacy MD5, kept for backward compat) */
   checksum: string;
   /** The last time the data set was updated  */
   timestamp: number;
@@ -32,6 +49,10 @@ export type PhishingDataMeta = {
    * This counteracts daily appends updates not removing inactive or false positive web addresses.
    */
   applicationVersion: string;
+  /** SHA256 of raw blocklist file (order-dependent), used for patch chaining */
+  sha256?: string;
+  /** SHA256 of sorted blocklist file (order-independent), used for integrity verification */
+  sortedSha256?: string;
 };
 
 /**
@@ -49,6 +70,8 @@ export const PHISHING_DOMAINS_META_KEY = new KeyDefinition<PhishingDataMeta>(
         checksum: value?.checksum ?? "",
         timestamp: value?.timestamp ?? 0,
         applicationVersion: value?.applicationVersion ?? "",
+        sha256: value?.sha256,
+        sortedSha256: value?.sortedSha256,
       };
     },
   },
@@ -64,15 +87,20 @@ export const PHISHING_DOMAINS_BLOB_KEY = new KeyDefinition<string>(
 
 /** Coordinates fetching, caching, and patching of known phishing web addresses */
 export class PhishingDataService {
-  private _testWebAddresses = this.getTestWebAddresses().concat("phishing.testcategory.com"); // Included for QA to test in prod
-  private _phishingMetaState = this.globalStateProvider.get(PHISHING_DOMAINS_META_KEY);
-  private _phishingBlobState = this.globalStateProvider.get(PHISHING_DOMAINS_BLOB_KEY);
+  // While background scripts do not necessarily need destroying,
+  // processes in PhishingDataService are memory intensive.
+  // We are adding the destroy to guard against accidental leaks.
+  private _destroy$ = new Subject<void>();
 
-  // In-memory set loaded from blob for fast lookups without reading large storage repeatedly
-  private _webAddressesSet: Set<string> | null = null;
+  private _testWebAddresses = this.getTestWebAddresses();
+  private _phishingMetaState = this.globalStateProvider.get(PHISHING_DOMAINS_META_KEY);
+
+  private indexedDbService: PhishingIndexedDbService;
 
   // How often are new web addresses added to the remote?
   readonly UPDATE_INTERVAL_DURATION = 24 * 60 * 60 * 1000; // 24 hours
+
+  private _backgroundUpdateTrigger$ = new Subject<PhishingDataMeta | null>();
 
   private _triggerUpdate$ = new Subject<void>();
   update$ = this._triggerUpdate$.pipe(
@@ -81,8 +109,8 @@ export class PhishingDataService {
       this._phishingMetaState.state$.pipe(
         first(), // Only take the first value to avoid an infinite loop when updating the cache below
         tap((metaState) => {
-          // Perform any updates in the background if needed
-          void this._backgroundUpdate(metaState);
+          // Perform any updates in the background
+          this._backgroundUpdateTrigger$.next(metaState);
         }),
         catchError((err: unknown) => {
           this.logService.error("[PhishingDataService] Background update failed to start.", err);
@@ -90,6 +118,7 @@ export class PhishingDataService {
         }),
       ),
     ),
+    takeUntil(this._destroy$),
     share(),
   );
 
@@ -99,9 +128,9 @@ export class PhishingDataService {
     private globalStateProvider: GlobalStateProvider,
     private logService: LogService,
     private platformUtilsService: PlatformUtilsService,
-    private resourceType: PhishingResourceType = PhishingResourceType.Links,
   ) {
     this.logService.debug("[PhishingDataService] Initializing service...");
+    this.indexedDbService = new PhishingIndexedDbService(this.logService);
     this.taskSchedulerService.registerTaskHandler(ScheduledTaskNames.phishingDomainUpdate, () => {
       this._triggerUpdate$.next();
     });
@@ -109,7 +138,20 @@ export class PhishingDataService {
       ScheduledTaskNames.phishingDomainUpdate,
       this.UPDATE_INTERVAL_DURATION,
     );
-    void this._loadBlobToMemory();
+    this._backgroundUpdateTrigger$
+      .pipe(
+        exhaustMap((currentMeta) => {
+          return this._backgroundUpdate(currentMeta);
+        }),
+        takeUntil(this._destroy$),
+      )
+      .subscribe();
+  }
+
+  dispose(): void {
+    // Signal all pipelines to stop and unsubscribe stored subscriptions
+    this._destroy$.next();
+    this._destroy$.complete();
   }
 
   /**
@@ -119,260 +161,444 @@ export class PhishingDataService {
    * @returns True if the URL is a known phishing web address, false otherwise
    */
   async isPhishingWebAddress(url: URL): Promise<boolean> {
-    if (!this._webAddressesSet) {
-      this.logService.debug("[PhishingDataService] Set not loaded; skipping check");
+    // Skip non-http(s) protocols - phishing database only contains web URLs
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
       return false;
     }
 
-    const set = this._webAddressesSet!;
-    const resource = getPhishingResources(this.resourceType);
+    // Quick check for QA/dev test addresses
+    if (this._testWebAddresses.includes(url.href)) {
+      this.logService.info("[PhishingDataService] Found test web address: " + url.href);
+      return true;
+    }
 
-    // Custom matcher per resource
-    if (resource && resource?.match) {
-      for (const entry of set) {
-        if (resource.match(url, entry)) {
-          return true;
+    try {
+      // Quick lookup: check direct presence of href in IndexedDB
+      // Also check without trailing slash since browsers add it but DB entries may not have it
+      const urlHref = url.href;
+      const urlWithoutTrailingSlash = urlHref.endsWith("/") ? urlHref.slice(0, -1) : null;
+
+      let hasUrl = await this.indexedDbService.hasUrl(urlHref);
+
+      if (!hasUrl && urlWithoutTrailingSlash) {
+        hasUrl = await this.indexedDbService.hasUrl(urlWithoutTrailingSlash);
+      }
+
+      // Check alternate protocol: block list may have http:// but browser navigated to https:// (or vice versa)
+      if (!hasUrl) {
+        const alternateHref = this.swapProtocol(urlHref);
+        if (alternateHref) {
+          hasUrl = await this.indexedDbService.hasUrl(alternateHref);
+
+          if (!hasUrl) {
+            const alternateWithoutTrailingSlash = alternateHref.endsWith("/")
+              ? alternateHref.slice(0, -1)
+              : null;
+            if (alternateWithoutTrailingSlash) {
+              hasUrl = await this.indexedDbService.hasUrl(alternateWithoutTrailingSlash);
+            }
+          }
         }
       }
-      return false;
+
+      if (hasUrl) {
+        this.logService.info("[PhishingDataService] Found phishing URL: " + urlHref);
+        return true;
+      }
+    } catch (err) {
+      this.logService.error("[PhishingDataService] IndexedDB lookup failed", err);
     }
 
-    // Default set-based lookup
-    return set.has(url.hostname);
+    return false;
   }
 
-  async getNextWebAddresses(
-    previous: PhishingDataMeta | null,
-  ): Promise<Partial<PhishingData> | null> {
-    const prevMeta = previous ?? { timestamp: 0, checksum: "", applicationVersion: "" };
-    const now = Date.now();
-
-    // Updates to check
-    const applicationVersion = await this.platformUtilsService.getApplicationVersion();
-    const remoteChecksum = await this.fetchPhishingChecksum(this.resourceType);
-
-    // Logic checks
-    const appVersionChanged = applicationVersion !== prevMeta.applicationVersion;
-    const masterChecksumChanged = remoteChecksum !== prevMeta.checksum;
-
-    // Check for full updated
-    if (masterChecksumChanged || appVersionChanged) {
-      this.logService.info("[PhishingDataService] Checksum or version changed; Fetching ALL.");
-      const remoteUrl = getPhishingResources(this.resourceType)!.remoteUrl;
-      const blob = await this.fetchAndCompress(remoteUrl);
-      return {
-        blob,
-        meta: { checksum: remoteChecksum, timestamp: now, applicationVersion },
-      };
+  /**
+   * Swaps the protocol of a URL string between http:// and https://.
+   * Returns null if the URL doesn't start with either protocol.
+   */
+  private swapProtocol(url: string): string | null {
+    if (url.startsWith("https://")) {
+      return "http://" + url.slice(8);
     }
-
-    // Check for daily file
-    const isCacheExpired = now - prevMeta.timestamp > this.UPDATE_INTERVAL_DURATION;
-
-    if (isCacheExpired) {
-      this.logService.info("[PhishingDataService] Daily cache expired; Fetching TODAY's");
-      const url = getPhishingResources(this.resourceType)!.todayUrl;
-      const newLines = await this.fetchText(url);
-      const prevBlob = (await firstValueFrom(this._phishingBlobState.state$)) ?? "";
-      const oldText = prevBlob ? await this._decompressString(prevBlob) : "";
-
-      // Join the new lines to the existing list
-      const combined = (oldText ? oldText + "\n" : "") + newLines.join("\n");
-
-      return {
-        blob: await this._compressString(combined),
-        meta: {
-          checksum: remoteChecksum,
-          timestamp: now, // Reset the timestamp
-          applicationVersion,
-        },
-      };
+    if (url.startsWith("http://")) {
+      return "https://" + url.slice(7);
     }
-
     return null;
   }
 
-  private async fetchPhishingChecksum(type: PhishingResourceType = PhishingResourceType.Domains) {
-    const checksumUrl = getPhishingResources(type)!.checksumUrl;
-    const response = await this.apiService.nativeFetch(new Request(checksumUrl));
-    if (!response.ok) {
-      throw new Error(`[PhishingDataService] Failed to fetch checksum: ${response.status}`);
+  // [FIXME] Pull fetches into api service
+  private async fetchPhishingChecksum() {
+    this.logService.debug(`[PhishingDataService] Fetching checksum from: ${PHISHING_CHECKSUM_URL}`);
+
+    try {
+      const response = await this.apiService.nativeFetch(new Request(PHISHING_CHECKSUM_URL));
+      if (!response.ok) {
+        throw new Error(
+          `[PhishingDataService] Failed to fetch checksum: ${response.status} ${response.statusText}`,
+        );
+      }
+
+      return await response.text();
+    } catch (error) {
+      this.logService.error(
+        `[PhishingDataService] Checksum fetch failed from ${PHISHING_CHECKSUM_URL}`,
+        error,
+      );
+      throw error;
     }
-    return response.text();
-  }
-  private async fetchAndCompress(url: string): Promise<string> {
-    const response = await this.apiService.nativeFetch(new Request(url));
-    if (!response.ok) {
-      throw new Error("Fetch failed");
-    }
-
-    const downloadStream = response.body!;
-    // Pipe through CompressionStream while it's downloading
-    const compressedStream = downloadStream.pipeThrough(new CompressionStream("gzip"));
-    // Convert to ArrayBuffer
-    const buffer = await new Response(compressedStream).arrayBuffer();
-    const bytes = new Uint8Array(buffer);
-
-    // Return as Base64 for storage
-    return (bytes as any).toBase64 ? (bytes as any).toBase64() : this._uint8ToBase64Fallback(bytes);
-  }
-
-  private async fetchText(url: string) {
-    const response = await this.apiService.nativeFetch(new Request(url));
-
-    if (!response.ok) {
-      throw new Error(`[PhishingDataService] Failed to fetch web addresses: ${response.status}`);
-    }
-
-    return response.text().then((text) => text.split("\n"));
   }
 
   private getTestWebAddresses() {
     const flag = devFlagEnabled("testPhishingUrls");
+    // Normalize URLs by converting to URL object and back to ensure consistent format (e.g., trailing slashes)
+    const testWebAddresses: string[] = [
+      new URL("http://phishing.testcategory.com").href,
+      new URL("https://phishing.testcategory.com").href,
+      new URL("https://phishing.testcategory.com/block").href,
+      new URL("https://bitwarden.github.io/phishing-test-page/inf-load/").href, // infinite loading page
+    ];
     if (!flag) {
-      return [];
+      return testWebAddresses;
     }
 
     const webAddresses = devFlagValue("testPhishingUrls") as unknown[];
     if (webAddresses && webAddresses instanceof Array) {
       this.logService.debug(
-        "[PhishingDetectionService] Dev flag enabled for testing phishing detection. Adding test phishing web addresses:",
+        "[PhishingDataService] Dev flag enabled for testing phishing detection. Adding test phishing web addresses:",
         webAddresses,
       );
-      return webAddresses as string[];
+      // Normalize dev flag URLs as well, filtering out invalid ones
+      const normalizedDevAddresses = (webAddresses as string[])
+        .filter((addr) => {
+          try {
+            new URL(addr);
+            return true;
+          } catch {
+            this.logService.warning(
+              `[PhishingDataService] Invalid test URL in dev flag, skipping: ${addr}`,
+            );
+            return false;
+          }
+        })
+        .map((addr) => new URL(addr).href);
+      return testWebAddresses.concat(normalizedDevAddresses);
     }
-    return [];
+    return testWebAddresses;
   }
 
-  // Runs the update flow in the background and retries up to 3 times on failure
-  private async _backgroundUpdate(previous: PhishingDataMeta | null): Promise<void> {
-    this.logService.info(`[PhishingDataService] Update web addresses triggered...`);
-    const phishingMeta: PhishingDataMeta = previous ?? {
-      timestamp: 0,
-      checksum: "",
-      applicationVersion: "",
-    };
-    // Start time for logging performance of update
-    const startTime = Date.now();
-    const maxAttempts = 3;
-    const delayMs = 5 * 60 * 1000; // 5 minutes
+  /**
+   * Fetch and parse the phishing manifest.
+   */
+  private async fetchManifest(): Promise<PhishingManifest> {
+    this.logService.info(`[PhishingDataService] Fetching manifest from ${PHISHING_MANIFEST_URL}`);
 
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      try {
-        const next = await this.getNextWebAddresses(phishingMeta);
-        if (!next) {
-          return; // No update needed
-        }
+    const response = await this.apiService.nativeFetch(
+      new Request(PHISHING_MANIFEST_URL, {
+        headers: { "Accept-Encoding": "gzip" },
+      }),
+    );
 
-        if (next.meta) {
-          await this._phishingMetaState.update(() => next!.meta!);
-        }
-        if (next.blob) {
-          await this._phishingBlobState.update(() => next!.blob!);
-          await this._loadBlobToMemory();
-        }
+    if (!response.ok) {
+      throw new Error(`Manifest fetch failed: ${response.status} ${response.statusText}`);
+    }
 
-        // Performance logging
-        const elapsed = Date.now() - startTime;
-        this.logService.info(`[PhishingDataService] Phishing data cache updated in ${elapsed}ms`);
-      } catch (err) {
-        this.logService.error(
-          `[PhishingDataService] Unable to update web addresses. Attempt ${attempt}.`,
-          err,
+    return (await response.json()) as PhishingManifest;
+  }
+
+  /**
+   * Fetch a patch file and parse into add/remove URL arrays.
+   */
+  private async fetchPatch(
+    patchPath: string,
+  ): Promise<{ additions: string[]; removals: string[] }> {
+    const url = PHISHING_PATCH_BASE_URL + patchPath;
+    this.logService.info(`[PhishingDataService] Fetching patch from ${url}`);
+
+    const response = await this.apiService.nativeFetch(
+      new Request(url, {
+        headers: { "Accept-Encoding": "gzip" },
+      }),
+    );
+
+    if (!response.ok) {
+      throw new Error(`Patch fetch failed: ${response.status} ${response.statusText}`);
+    }
+
+    const text = await response.text();
+    const additions: string[] = [];
+    const removals: string[] = [];
+
+    for (const line of text.split("\n")) {
+      const trimmed = line.trim();
+      if (trimmed.startsWith("+")) {
+        additions.push(trimmed.slice(1));
+      } else if (trimmed.startsWith("-")) {
+        removals.push(trimmed.slice(1));
+      }
+    }
+
+    return { additions, removals };
+  }
+
+  /**
+   * Apply a chain of patches to bring the local blocklist up to date.
+   * Returns the final sha256 after all patches applied, or null if no valid chain found.
+   */
+  private async applyPatchChain(
+    manifest: PhishingManifest,
+    currentSha256: string,
+  ): Promise<string | null> {
+    const patchMap = new Map(manifest.patches.map((p) => [p.from_sha256, p]));
+
+    let localSha256 = currentSha256;
+    let patchesApplied = 0;
+
+    while (localSha256 !== manifest.full_list.sha256) {
+      if (patchesApplied >= manifest.patches.length) {
+        this.logService.warning(
+          `[PhishingDataService] Patch chain exceeded maximum iterations (${manifest.patches.length}) -- falling back to full download`,
         );
-        if (attempt < maxAttempts) {
-          await new Promise((res) => setTimeout(res, delayMs));
-        } else {
-          const elapsed = Date.now() - startTime;
-          this.logService.error(
-            `[PhishingDataService] Retries unsuccessful after ${elapsed}ms. Unable to update web addresses.`,
-            err,
-          );
+        return null;
+      }
+
+      const patch = patchMap.get(localSha256);
+      if (!patch) {
+        this.logService.info(
+          `[PhishingDataService] No patch found for sha256 ${localSha256.slice(0, 12)}... — falling back to full download`,
+        );
+        return null;
+      }
+
+      const { additions, removals } = await this.fetchPatch(patch.path);
+
+      if (removals.length > 0) {
+        const removed = await this.indexedDbService.removeUrls(removals);
+        if (!removed) {
+          throw new Error(`Failed to remove ${removals.length} URLs during patch ${patch.date}`);
         }
       }
-    }
-  }
-
-  // [FIXME] Move compression helpers to a shared utils library
-  // to separate from phishing data service.
-  // ------------------------- Blob and Compression Handling -------------------------
-  private async _compressString(input: string): Promise<string> {
-    try {
-      const stream = new Blob([input]).stream().pipeThrough(new CompressionStream("gzip"));
-
-      const compressedBuffer = await new Response(stream).arrayBuffer();
-      const bytes = new Uint8Array(compressedBuffer);
-
-      // Modern browsers support direct toBase64 conversion
-      // For older support, use fallback
-      return (bytes as any).toBase64
-        ? (bytes as any).toBase64()
-        : this._uint8ToBase64Fallback(bytes);
-    } catch (err) {
-      this.logService.error("[PhishingDataService] Compression failed", err);
-      return btoa(encodeURIComponent(input));
-    }
-  }
-
-  private async _decompressString(base64: string): Promise<string> {
-    try {
-      // Modern browsers support direct toBase64 conversion
-      // For older support, use fallback
-      const bytes = (Uint8Array as any).fromBase64
-        ? (Uint8Array as any).fromBase64(base64)
-        : this._base64ToUint8Fallback(base64);
-      if (bytes == null) {
-        throw new Error("Base64 decoding resulted in null");
-      }
-      const byteResponse = new Response(bytes);
-      if (!byteResponse.body) {
-        throw new Error("Response body is null");
-      }
-      const stream = byteResponse.body.pipeThrough(new DecompressionStream("gzip"));
-      const streamResponse = new Response(stream);
-      return await streamResponse.text();
-    } catch (err) {
-      this.logService.error("[PhishingDataService] Decompression failed", err);
-      return decodeURIComponent(atob(base64));
-    }
-  }
-
-  // Try to load compressed newline blob into an in-memory Set for fast lookups
-  private async _loadBlobToMemory(): Promise<void> {
-    this.logService.debug("[PhishingDataService] Loading data blob into memory...");
-    try {
-      const blobBase64 = await firstValueFrom(this._phishingBlobState.state$);
-      if (!blobBase64) {
-        return;
+      if (additions.length > 0) {
+        const added = await this.indexedDbService.addUrls(additions);
+        if (!added) {
+          throw new Error(`Failed to add ${additions.length} URLs during patch ${patch.date}`);
+        }
       }
 
-      const text = await this._decompressString(blobBase64);
-      // Split and filter
-      const lines = text.split(/\r?\n/);
-      const newWebAddressesSet = new Set(lines);
+      localSha256 = patch.to_sha256;
+      patchesApplied++;
 
-      // Add test addresses
-      this._testWebAddresses.forEach((a) => newWebAddressesSet.add(a));
-      this._webAddressesSet = new Set(newWebAddressesSet);
       this.logService.info(
-        `[PhishingDataService] loaded ${this._webAddressesSet.size} addresses into memory from blob`,
+        `[PhishingDataService] Applied patch ${patch.date} (${additions.length} added, ${removals.length} removed)`,
       );
-    } catch (err) {
-      this.logService.error("[PhishingDataService] Failed to load blob into memory", err);
     }
-  }
-  private _uint8ToBase64Fallback(bytes: Uint8Array): string {
-    const CHUNK_SIZE = 0x8000; // 32KB chunks
-    let binary = "";
-    for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
-      const chunk = bytes.subarray(i, i + CHUNK_SIZE);
-      binary += String.fromCharCode.apply(null, chunk as any);
-    }
-    return btoa(binary);
+
+    this.logService.info(
+      `[PhishingDataService] Delta sync complete: ${patchesApplied} patch(es) applied`,
+    );
+
+    return localSha256;
   }
 
-  private _base64ToUint8Fallback(base64: string): Uint8Array {
-    const binary = atob(base64);
-    return Uint8Array.from(binary, (c) => c.charCodeAt(0));
+  private _backgroundUpdate(
+    previous: PhishingDataMeta | null,
+  ): Observable<PhishingDataMeta | null> {
+    return defer(() => {
+      const startTime = Date.now();
+      return from(this._performDeltaSync(previous)).pipe(
+        concatMap((result) => {
+          if (result.updated) {
+            return from(this._phishingMetaState.update(() => result.meta)).pipe(
+              tap(() => {
+                const elapsed = Date.now() - startTime;
+                this.logService.info(`[PhishingDataService] Update completed in ${elapsed}ms`);
+              }),
+              map(() => result.meta),
+            );
+          }
+
+          this.logService.info("[PhishingDataService] No update needed");
+          return of(previous);
+        }),
+      );
+    }).pipe(
+      retry({
+        count: 2,
+        delay: (error, retryCount) => {
+          this.logService.error(
+            `[PhishingDataService] Error during update (attempt ${retryCount}/3):`,
+            error,
+          );
+          return timer(5 * 60 * 1000);
+        },
+      }),
+      catchError((error: unknown) => {
+        this.logService.error(`[PhishingDataService] All update attempts failed:`, error);
+        return of(previous);
+      }),
+    );
+  }
+
+  /**
+   * Core delta sync logic.
+   */
+  private async _performDeltaSync(
+    previous: PhishingDataMeta | null,
+  ): Promise<{ meta: PhishingDataMeta; updated: boolean }> {
+    const applicationVersion = await this.platformUtilsService.getApplicationVersion();
+
+    if (applicationVersion !== previous?.applicationVersion) {
+      this.logService.info("[PhishingDataService] App version changed — performing full update");
+      return this._performFullUpdate(applicationVersion);
+    }
+
+    let manifest: PhishingManifest;
+    try {
+      manifest = await this.fetchManifest();
+    } catch (e) {
+      this.logService.warning(
+        "[PhishingDataService] Failed to fetch manifest — falling back to legacy sync",
+        e,
+      );
+      return this._performLegacySync(previous, applicationVersion);
+    }
+
+    const localSha256 = previous?.sha256;
+
+    if (!localSha256) {
+      this.logService.info("[PhishingDataService] No local sha256 — performing full update");
+      return this._performFullUpdate(applicationVersion, manifest);
+    }
+
+    if (localSha256 === manifest.full_list.sha256) {
+      this.logService.info("[PhishingDataService] Blocklist is up to date");
+      return {
+        meta: { ...previous, timestamp: Date.now(), applicationVersion },
+        updated: false,
+      };
+    }
+
+    const resultSha256 = await this.applyPatchChain(manifest, localSha256);
+
+    if (resultSha256 === null) {
+      return this._performFullUpdate(applicationVersion, manifest);
+    }
+
+    // Patch chain structure guarantees integrity via from_sha256 -> to_sha256 chaining.
+    // addUrls/removeUrls failures throw inside applyPatchChain, triggering retry.
+    return {
+      meta: {
+        checksum: previous?.checksum ?? "",
+        timestamp: Date.now(),
+        applicationVersion,
+        sha256: manifest.full_list.sha256,
+        sortedSha256: manifest.full_list.sorted_sha256,
+      },
+      updated: true,
+    };
+  }
+
+  /**
+   * Full update: download entire blocklist and verify against manifest if available.
+   * When called from the app-version-change path, manifest is fetched internally.
+   * When called from other paths, manifest is passed in.
+   */
+  private async _performFullUpdate(
+    applicationVersion: string,
+    manifest?: PhishingManifest | null,
+  ): Promise<{ meta: PhishingDataMeta; updated: boolean }> {
+    // If no manifest provided, try to fetch one for verification
+    if (manifest === undefined) {
+      try {
+        manifest = await this.fetchManifest();
+      } catch {
+        manifest = null;
+      }
+    }
+
+    this.logService.info(
+      `[PhishingDataService] Starting FULL update using ${PHISHING_PRIMARY_URL}`,
+    );
+
+    const response = await this.apiService.nativeFetch(
+      new Request(PHISHING_PRIMARY_URL, {
+        headers: { "Accept-Encoding": "gzip" },
+      }),
+    );
+
+    if (!response.ok || !response.body) {
+      throw new Error(`Full update failed: ${response.status} ${response.statusText}`);
+    }
+
+    const streamSha256 = await this.indexedDbService.saveUrlsFromStream(response.body);
+
+    if (!streamSha256) {
+      throw new Error("Stream save failed: no SHA256 returned");
+    }
+
+    // Verify stream SHA256 against manifest if available
+    if (manifest) {
+      if (streamSha256 !== manifest.full_list.sha256) {
+        throw new Error(
+          `Full download SHA256 mismatch: ${streamSha256.slice(0, 12)}... !== ${manifest.full_list.sha256.slice(0, 12)}...`,
+        );
+      }
+    }
+
+    return {
+      meta: {
+        checksum: "",
+        timestamp: Date.now(),
+        applicationVersion,
+        sha256: manifest?.full_list.sha256 ?? streamSha256 ?? undefined,
+        sortedSha256: manifest?.full_list.sorted_sha256,
+      },
+      updated: true,
+    };
+  }
+
+  /**
+   * Legacy sync fallback when manifest is unavailable.
+   */
+  private async _performLegacySync(
+    previous: PhishingDataMeta | null,
+    applicationVersion: string,
+  ): Promise<{ meta: PhishingDataMeta; updated: boolean }> {
+    const remoteChecksum = await this.fetchPhishingChecksum();
+
+    if (remoteChecksum === previous?.checksum) {
+      return {
+        meta: { ...previous!, timestamp: Date.now(), applicationVersion },
+        updated: false,
+      };
+    }
+
+    this.logService.info(
+      `[PhishingDataService] Legacy sync: checksum changed — full update from ${PHISHING_PRIMARY_URL}`,
+    );
+
+    const response = await this.apiService.nativeFetch(
+      new Request(PHISHING_PRIMARY_URL, {
+        headers: { "Accept-Encoding": "gzip" },
+      }),
+    );
+
+    if (!response.ok || !response.body) {
+      throw new Error(`Full update failed: ${response.status}`);
+    }
+
+    const streamSha256 = await this.indexedDbService.saveUrlsFromStream(response.body);
+
+    if (!streamSha256) {
+      throw new Error("Legacy sync stream save failed: no SHA256 returned");
+    }
+
+    return {
+      meta: {
+        checksum: remoteChecksum,
+        timestamp: Date.now(),
+        applicationVersion,
+      },
+      updated: true,
+    };
   }
 }
